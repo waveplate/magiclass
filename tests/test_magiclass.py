@@ -176,6 +176,40 @@ class FailIfCalledBackend:
         raise AssertionError(f"Unexpected regeneration for {request.method_name}")
 
 
+class CallSiteCapturingBackend:
+    def __init__(self) -> None:
+        self.requests: list[GenerationRequest] = []
+
+    def generate_method(self, request: GenerationRequest) -> str:
+        self.requests.append(request)
+
+        if request.method_name == "__sub__":
+            return """
+def __sub__(self, *args, **kwargs):
+    return args[0]
+"""
+
+        if request.method_name == "__contains__":
+            return """
+def __contains__(self, *args, **kwargs):
+    return True
+"""
+
+        if request.method_name == "__matmul__":
+            return """
+def __matmul__(self, *args, **kwargs):
+    return args[0]
+"""
+
+        if request.method_name == "__rshift__":
+            return """
+def __rshift__(self, *args, **kwargs):
+    return args[0]
+"""
+
+        raise KeyError(request.method_name)
+
+
 class MagiclassTests(unittest.TestCase):
     def make_instance(
         self,
@@ -335,6 +369,96 @@ instance.remember("token", "persisted")
 
             self.assertEqual(path.parts, ["home", "malcom"])
             self.assertEqual(str(new_path), "/home/malcom/dev/project")
+
+    def test_dunder_requests_capture_operator_source_and_comment_hints(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            backend = CallSiteCapturingBackend()
+            magiclass.configure_default(
+                backend=backend,
+                persistence_path=Path(directory) / "dunder-context.pkl",
+                autosave=False,
+            )
+
+            magiclass.ImgCtx = type
+            ImgCtx = magiclass.ImgCtx
+            img1 = ImgCtx()
+            img2 = ImgCtx()
+            img3 = ImgCtx()
+
+            # subtract pixel values of img1 from img2 and return the result
+            difference = img2 - img1
+
+            # if img1 contains a 2d area of pixels matching img3
+            contains = img3 in img1
+
+            brightened = img1 @ 1.2  # (1.2*r, 1.2*g, 1.2*b) for every pixel
+
+            # (5.0*r, 1.0*g, 1.0*b)
+            reddened = img1 @ (5.0, 1.0, 1.0)
+
+            shifted = img1 >> 10  # shift all pixels to the right by 10
+
+            self.assertIs(difference, img1)
+            self.assertTrue(contains)
+            self.assertEqual(brightened, 1.2)
+            self.assertEqual(reddened, (5.0, 1.0, 1.0))
+            self.assertEqual(shifted, 10)
+
+            requests_by_name = {request.method_name: request for request in backend.requests}
+            float_matmul_request = next(
+                request
+                for request in backend.requests
+                if request.method_name == "__matmul__"
+                and request.signature_key[1] == ("builtins.float",)
+            )
+            tuple_matmul_request = next(
+                request
+                for request in backend.requests
+                if request.method_name == "__matmul__"
+                and request.signature_key[1] == ("builtins.tuple",)
+            )
+
+            sub_request = requests_by_name["__sub__"]
+            self.assertEqual(sub_request.receiver_expression, "img2")
+            self.assertEqual(sub_request.expression_source, "img2 - img1")
+            self.assertIn("difference = img2 - img1", sub_request.statement_source or "")
+            self.assertIn(
+                "subtract pixel values of img1 from img2 and return the result",
+                sub_request.comment_hints,
+            )
+            self.assertEqual(sub_request.positional[0].caller_name, "img1")
+
+            contains_request = requests_by_name["__contains__"]
+            self.assertEqual(contains_request.receiver_expression, "img1")
+            self.assertEqual(contains_request.expression_source, "img3 in img1")
+            self.assertEqual(contains_request.positional[0].caller_name, "img3")
+            self.assertIn(
+                "if img1 contains a 2d area of pixels matching img3",
+                contains_request.comment_hints,
+            )
+
+            self.assertEqual(float_matmul_request.receiver_expression, "img1")
+            self.assertEqual(float_matmul_request.expression_source, "img1 @ 1.2")
+            self.assertEqual(float_matmul_request.positional[0].caller_name, "1.2")
+            self.assertIn(
+                "(1.2*r, 1.2*g, 1.2*b) for every pixel",
+                float_matmul_request.comment_hints,
+            )
+            self.assertIn("Observed use-site context:", float_matmul_request.build_prompt())
+
+            self.assertEqual(tuple_matmul_request.receiver_expression, "img1")
+            self.assertEqual(tuple_matmul_request.expression_source, "img1 @ (5.0, 1.0, 1.0)")
+            self.assertIn("5.0", tuple_matmul_request.positional[0].caller_name)
+            self.assertIn("(5.0*r, 1.0*g, 1.0*b)", tuple_matmul_request.comment_hints)
+
+            rshift_request = requests_by_name["__rshift__"]
+            self.assertEqual(rshift_request.receiver_expression, "img1")
+            self.assertEqual(rshift_request.expression_source, "img1 >> 10")
+            self.assertEqual(rshift_request.positional[0].caller_name, "10")
+            self.assertIn(
+                "shift all pixels to the right by 10",
+                rshift_request.comment_hints,
+            )
 
     def test_write_script_can_export_runtime_module_as_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

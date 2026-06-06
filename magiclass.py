@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import atexit
 import ast
+import io
 import inspect
+import linecache
 import pickle
 import pprint
 import re
@@ -11,6 +13,7 @@ import subprocess
 import sys
 import threading
 import textwrap
+import tokenize
 import types
 import weakref
 from dataclasses import dataclass
@@ -202,6 +205,88 @@ _DEFAULT_INSTANCE: "Magiclass | None" = None
 _DEFAULT_INSTANCE_LOCK = threading.RLock()
 
 
+BINOP_MAGIC_METHODS: dict[type[ast.operator], str] = {
+    ast.Add: "__add__",
+    ast.Sub: "__sub__",
+    ast.Mult: "__mul__",
+    ast.MatMult: "__matmul__",
+    ast.Div: "__truediv__",
+    ast.FloorDiv: "__floordiv__",
+    ast.Mod: "__mod__",
+    ast.Pow: "__pow__",
+    ast.LShift: "__lshift__",
+    ast.RShift: "__rshift__",
+    ast.BitAnd: "__and__",
+    ast.BitXor: "__xor__",
+    ast.BitOr: "__or__",
+}
+
+REFLECTED_BINOP_MAGIC_METHODS: dict[type[ast.operator], str] = {
+    ast.Add: "__radd__",
+    ast.Sub: "__rsub__",
+    ast.Mult: "__rmul__",
+    ast.MatMult: "__rmatmul__",
+    ast.Div: "__rtruediv__",
+    ast.FloorDiv: "__rfloordiv__",
+    ast.Mod: "__rmod__",
+    ast.Pow: "__rpow__",
+    ast.LShift: "__rlshift__",
+    ast.RShift: "__rrshift__",
+    ast.BitAnd: "__rand__",
+    ast.BitXor: "__rxor__",
+    ast.BitOr: "__ror__",
+}
+
+INPLACE_BINOP_MAGIC_METHODS: dict[type[ast.operator], str] = {
+    ast.Add: "__iadd__",
+    ast.Sub: "__isub__",
+    ast.Mult: "__imul__",
+    ast.MatMult: "__imatmul__",
+    ast.Div: "__itruediv__",
+    ast.FloorDiv: "__ifloordiv__",
+    ast.Mod: "__imod__",
+    ast.Pow: "__ipow__",
+    ast.LShift: "__ilshift__",
+    ast.RShift: "__irshift__",
+    ast.BitAnd: "__iand__",
+    ast.BitXor: "__ixor__",
+    ast.BitOr: "__ior__",
+}
+
+UNARY_MAGIC_METHODS: dict[type[ast.unaryop], str] = {
+    ast.USub: "__neg__",
+    ast.UAdd: "__pos__",
+    ast.Invert: "__invert__",
+}
+
+COMPARE_MAGIC_METHODS: dict[type[ast.cmpop], str] = {
+    ast.Lt: "__lt__",
+    ast.LtE: "__le__",
+    ast.Eq: "__eq__",
+    ast.NotEq: "__ne__",
+    ast.Gt: "__gt__",
+    ast.GtE: "__ge__",
+}
+
+BUILTIN_MAGIC_METHODS: dict[str, str] = {
+    "abs": "__abs__",
+    "bool": "__bool__",
+    "bytes": "__bytes__",
+    "complex": "__complex__",
+    "divmod": "__divmod__",
+    "float": "__float__",
+    "format": "__format__",
+    "hash": "__hash__",
+    "int": "__int__",
+    "iter": "__iter__",
+    "len": "__len__",
+    "next": "__next__",
+    "reversed": "__reversed__",
+    "round": "__round__",
+    "str": "__str__",
+}
+
+
 def _qualified_type_name(value: Any) -> str:
     cls = type(value)
     return f"{cls.__module__}.{cls.__qualname__}"
@@ -230,39 +315,327 @@ def _find_external_frame() -> Any:
     return None
 
 
-def _infer_caller_names_from_stack(positional_count: int) -> list[str]:
-    fallback = [f"arg{index}" for index in range(positional_count)]
-    if positional_count == 0:
-        return fallback
+@dataclass(frozen=True)
+class CallSiteInsight:
+    positional_names: tuple[str, ...]
+    receiver_expression: str | None = None
+    expression_source: str | None = None
+    statement_source: str | None = None
+    comment_hints: tuple[str, ...] = ()
 
-    caller_frame = _find_external_frame()
-    if caller_frame is None:
-        return fallback
 
-    info = inspect.getframeinfo(caller_frame, context=1)
-    if not info.code_context:
-        return fallback
+@dataclass(frozen=True)
+class _CallSiteMatch:
+    positional_names: tuple[str, ...]
+    receiver_expression: str | None
+    expression_source: str | None
+    start_line: int
+    end_line: int
 
-    source = info.code_context[0].strip()
-    try:
-        tree = ast_parse_call(source)
-    except Exception:
-        return fallback
 
-    if tree is None:
-        return fallback
+def _fallback_argument_names(positional_count: int) -> tuple[str, ...]:
+    return tuple(f"arg{index}" for index in range(positional_count))
 
-    names: list[str] = []
-    for index, argument in enumerate(tree.args):
-        if hasattr(argument, "id"):
-            names.append(argument.id)
-        else:
-            names.append(f"arg{index}")
+
+def _node_covers_line(node: ast.AST, line_number: int) -> bool:
+    start_line = getattr(node, "lineno", None)
+    end_line = getattr(node, "end_lineno", None)
+    if start_line is None or end_line is None:
+        return False
+    return start_line <= line_number <= end_line
+
+
+def _node_size_key(node: ast.AST) -> tuple[int, int, int]:
+    start_line = getattr(node, "lineno", 0)
+    end_line = getattr(node, "end_lineno", start_line)
+    start_col = getattr(node, "col_offset", 0)
+    end_col = getattr(node, "end_col_offset", start_col)
+    line_span = end_line - start_line
+    column_span = end_col - start_col if line_span == 0 else end_col
+    return (line_span, column_span, start_col)
+
+
+def _source_for_node(source_text: str, node: ast.AST | None) -> str | None:
+    if node is None:
+        return None
+    segment = ast.get_source_segment(source_text, node)
+    if segment is None:
+        return None
+    return textwrap.dedent(segment).strip() or None
+
+
+def _argument_names_from_nodes(
+    source_text: str,
+    nodes: list[ast.AST],
+    positional_count: int,
+) -> tuple[str, ...]:
+    names = []
+    for index, node in enumerate(nodes):
+        name = _source_for_node(source_text, node)
+        names.append(name or f"arg{index}")
 
     while len(names) < positional_count:
         names.append(f"arg{len(names)}")
 
-    return names[:positional_count]
+    return tuple(names[:positional_count])
+
+
+def _match_call_node(
+    method_name: str,
+    node: ast.Call,
+    source_text: str,
+    positional_count: int,
+) -> _CallSiteMatch | None:
+    receiver_node: ast.AST | None = None
+    argument_nodes: list[ast.AST] = []
+
+    builtin_name = None
+    if isinstance(node.func, ast.Name):
+        builtin_name = BUILTIN_MAGIC_METHODS.get(node.func.id)
+    elif isinstance(node.func, ast.Attribute) and node.func.attr == "fspath":
+        builtin_name = "__fspath__"
+
+    if builtin_name == method_name and node.args:
+        receiver_node = node.args[0]
+        if method_name == "__divmod__":
+            argument_nodes = list(node.args[1:2])
+        elif method_name in {"__format__", "__round__"}:
+            argument_nodes = list(node.args[1:])
+        else:
+            argument_nodes = []
+    elif builtin_name is None and method_name == "__call__":
+        receiver_node = node.func
+        argument_nodes = list(node.args)
+    elif isinstance(node.func, ast.Attribute) and node.func.attr == method_name:
+        receiver_node = node.func.value
+        argument_nodes = list(node.args)
+    else:
+        return None
+
+    return _CallSiteMatch(
+        positional_names=_argument_names_from_nodes(source_text, argument_nodes, positional_count),
+        receiver_expression=_source_for_node(source_text, receiver_node),
+        expression_source=_source_for_node(source_text, node),
+        start_line=node.lineno,
+        end_line=node.end_lineno,
+    )
+
+
+def _match_operator_node(
+    method_name: str,
+    node: ast.AST,
+    source_text: str,
+    positional_count: int,
+) -> _CallSiteMatch | None:
+    receiver_node: ast.AST | None = None
+    argument_nodes: list[ast.AST] = []
+
+    if isinstance(node, ast.BinOp):
+        direct_name = BINOP_MAGIC_METHODS.get(type(node.op))
+        reflected_name = REFLECTED_BINOP_MAGIC_METHODS.get(type(node.op))
+        if direct_name == method_name:
+            receiver_node = node.left
+            argument_nodes = [node.right]
+        elif reflected_name == method_name:
+            receiver_node = node.right
+            argument_nodes = [node.left]
+        else:
+            return None
+    elif isinstance(node, ast.AugAssign):
+        if INPLACE_BINOP_MAGIC_METHODS.get(type(node.op)) != method_name:
+            return None
+        receiver_node = node.target
+        argument_nodes = [node.value]
+    elif isinstance(node, ast.UnaryOp):
+        if UNARY_MAGIC_METHODS.get(type(node.op)) != method_name:
+            return None
+        receiver_node = node.operand
+    elif isinstance(node, ast.Compare):
+        if len(node.ops) != 1 or len(node.comparators) != 1:
+            return None
+        op = node.ops[0]
+        comparator = node.comparators[0]
+        if COMPARE_MAGIC_METHODS.get(type(op)) == method_name:
+            receiver_node = node.left
+            argument_nodes = [comparator]
+        elif isinstance(op, (ast.In, ast.NotIn)) and method_name == "__contains__":
+            receiver_node = comparator
+            argument_nodes = [node.left]
+        else:
+            return None
+    elif isinstance(node, ast.Subscript):
+        if method_name != "__getitem__" or not isinstance(node.ctx, ast.Load):
+            return None
+        receiver_node = node.value
+        argument_nodes = [node.slice]
+    elif isinstance(node, ast.Assign):
+        if method_name != "__setitem__" or len(node.targets) != 1:
+            return None
+        target = node.targets[0]
+        if not isinstance(target, ast.Subscript):
+            return None
+        receiver_node = target.value
+        argument_nodes = [target.slice, node.value]
+    elif isinstance(node, ast.Delete):
+        if method_name != "__delitem__" or len(node.targets) != 1:
+            return None
+        target = node.targets[0]
+        if not isinstance(target, ast.Subscript):
+            return None
+        receiver_node = target.value
+        argument_nodes = [target.slice]
+    elif isinstance(node, ast.For):
+        if method_name != "__iter__":
+            return None
+        receiver_node = node.iter
+    elif isinstance(node, ast.AsyncFor):
+        if method_name != "__aiter__":
+            return None
+        receiver_node = node.iter
+    elif isinstance(node, ast.With):
+        if method_name != "__enter__" or len(node.items) != 1:
+            return None
+        receiver_node = node.items[0].context_expr
+    elif isinstance(node, ast.AsyncWith):
+        if method_name != "__aenter__" or len(node.items) != 1:
+            return None
+        receiver_node = node.items[0].context_expr
+    elif isinstance(node, ast.Await):
+        if method_name != "__await__":
+            return None
+        receiver_node = node.value
+    else:
+        return None
+
+    return _CallSiteMatch(
+        positional_names=_argument_names_from_nodes(source_text, argument_nodes, positional_count),
+        receiver_expression=_source_for_node(source_text, receiver_node),
+        expression_source=_source_for_node(source_text, node),
+        start_line=node.lineno,
+        end_line=node.end_lineno,
+    )
+
+
+def _extract_inline_comment(line: str, minimum_column: int = 0) -> str | None:
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(line).readline)
+    except tokenize.TokenError:
+        return None
+
+    for token_type, token_text, start, _, _ in tokens:
+        if token_type == tokenize.COMMENT and start[1] >= minimum_column:
+            return token_text.lstrip("#").strip() or None
+    return None
+
+
+def _extract_leading_comment_hints(lines: list[str], start_line: int) -> tuple[str, ...]:
+    comments: list[str] = []
+    index = start_line - 2
+    while index >= 0:
+        stripped = lines[index].strip()
+        if not stripped:
+            break
+        if not stripped.startswith("#"):
+            break
+        text = stripped[1:].strip()
+        if text:
+            comments.append(text)
+        index -= 1
+    comments.reverse()
+    return tuple(comments)
+
+
+def _statement_source_from_lines(
+    lines: list[str],
+    start_line: int,
+    end_line: int,
+) -> str | None:
+    if not lines or start_line <= 0 or end_line < start_line:
+        return None
+    segment = "".join(lines[start_line - 1 : end_line])
+    normalized = textwrap.dedent(segment).strip()
+    return normalized or None
+
+
+def _find_smallest_enclosing_statement(tree: ast.AST, line_number: int) -> ast.stmt | None:
+    candidates = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.stmt) and _node_covers_line(node, line_number)
+    ]
+    if not candidates:
+        return None
+    return min(candidates, key=_node_size_key)
+
+
+def _infer_call_site_insight(method_name: str, positional_count: int) -> CallSiteInsight:
+    fallback = _fallback_argument_names(positional_count)
+
+    caller_frame = _find_external_frame()
+    if caller_frame is None:
+        return CallSiteInsight(positional_names=fallback)
+
+    source_lines = linecache.getlines(caller_frame.f_code.co_filename, caller_frame.f_globals)
+    if not source_lines:
+        return CallSiteInsight(positional_names=fallback)
+
+    source = "".join(source_lines)
+    try:
+        tree = ast.parse(source, mode="exec")
+    except Exception:
+        return CallSiteInsight(positional_names=fallback)
+
+    line_number = caller_frame.f_lineno
+    best_match: _CallSiteMatch | None = None
+    best_match_key: tuple[int, int, int] | None = None
+
+    for node in ast.walk(tree):
+        if not _node_covers_line(node, line_number):
+            continue
+        if isinstance(node, ast.Call):
+            match = _match_call_node(method_name, node, source, positional_count)
+        else:
+            match = _match_operator_node(method_name, node, source, positional_count)
+        if match is None:
+            continue
+        node_key = _node_size_key(node)
+        if best_match is None or best_match_key is None or node_key < best_match_key:
+            best_match = match
+            best_match_key = node_key
+
+    statement = _find_smallest_enclosing_statement(tree, line_number)
+    statement_start_line = (
+        getattr(statement, "lineno", line_number)
+        if statement is not None
+        else getattr(best_match, "start_line", line_number)
+    )
+    statement_source = _statement_source_from_lines(source_lines, statement_start_line, line_number)
+    comment_hints = list(_extract_leading_comment_hints(source_lines, statement_start_line))
+
+    if best_match is None:
+        if 0 < line_number <= len(source_lines):
+            inline_comment = _extract_inline_comment(source_lines[line_number - 1])
+            if inline_comment:
+                comment_hints.append(inline_comment)
+        return CallSiteInsight(
+            positional_names=fallback,
+            statement_source=statement_source,
+            comment_hints=tuple(comment_hints),
+        )
+
+    comment_line = best_match.end_line
+    if 0 < comment_line <= len(source_lines):
+        inline_comment = _extract_inline_comment(source_lines[comment_line - 1])
+        if inline_comment:
+            comment_hints.append(inline_comment)
+
+    return CallSiteInsight(
+        positional_names=best_match.positional_names,
+        receiver_expression=best_match.receiver_expression,
+        expression_source=best_match.expression_source,
+        statement_source=statement_source,
+        comment_hints=tuple(comment_hints),
+    )
 
 
 def _signature_key_from_values(
@@ -447,6 +820,10 @@ class GenerationRequest:
     state_preview: str
     known_methods: tuple[str, ...]
     magic_hint: str | None
+    receiver_expression: str | None = None
+    expression_source: str | None = None
+    statement_source: str | None = None
+    comment_hints: tuple[str, ...] = ()
     previous_source: str | None = None
     previous_error: str | None = None
 
@@ -466,6 +843,26 @@ class GenerationRequest:
 
         if self.magic_hint:
             lines.append(f"Python protocol requirement: {self.magic_hint}")
+
+        if (
+            self.receiver_expression
+            or self.expression_source
+            or self.statement_source
+            or self.comment_hints
+        ):
+            lines.append("Observed use-site context:")
+            if self.statement_source:
+                lines.append(f"- statement: {self.statement_source}")
+            if self.expression_source and self.expression_source != self.statement_source:
+                lines.append(f"- focused expression: {self.expression_source}")
+            if self.receiver_expression:
+                lines.append(f"- receiver expression: {self.receiver_expression}")
+            for comment_hint in self.comment_hints:
+                lines.append(f"- nearby comment hint: {comment_hint}")
+            if self.method_name.startswith("__") and self.method_name.endswith("__"):
+                lines.append(
+                    "Prefer the behavior implied by this concrete use site and its comments when the operator meaning is ambiguous."
+                )
 
         lines.append("Positional arguments for this call:")
         if self.positional:
@@ -770,7 +1167,8 @@ class GeneratedClassDefinition:
         previous_source: str | None = None,
         previous_error: str | None = None,
     ) -> GenerationRequest:
-        caller_names = _infer_caller_names_from_stack(len(args))
+        call_site = _infer_call_site_insight(signature_key[0], len(args))
+        caller_names = call_site.positional_names
         positional = tuple(
             ArgumentDetail(
                 binding=f"args[{index}]",
@@ -799,6 +1197,10 @@ class GeneratedClassDefinition:
             state_preview=_safe_repr(getattr(instance, "state", {})),
             known_methods=known_methods,
             magic_hint=MAGIC_METHOD_HINTS.get(signature_key[0]),
+            receiver_expression=call_site.receiver_expression,
+            expression_source=call_site.expression_source,
+            statement_source=call_site.statement_source,
+            comment_hints=call_site.comment_hints,
             previous_source=previous_source,
             previous_error=previous_error,
         )
@@ -1125,7 +1527,8 @@ class Magiclass:
         previous_error: str | None = None,
     ) -> GenerationRequest:
         method_name = signature_key[0]
-        caller_names = self._infer_caller_names(method_name, len(args), kwargs)
+        call_site = self._infer_caller_names(method_name, len(args), kwargs)
+        caller_names = call_site.positional_names
         positional = tuple(
             ArgumentDetail(
                 binding=f"args[{index}]",
@@ -1154,6 +1557,10 @@ class Magiclass:
             state_preview=_safe_repr(self.state),
             known_methods=known_methods,
             magic_hint=MAGIC_METHOD_HINTS.get(method_name),
+            receiver_expression=call_site.receiver_expression,
+            expression_source=call_site.expression_source,
+            statement_source=call_site.statement_source,
+            comment_hints=call_site.comment_hints,
             previous_source=previous_source,
             previous_error=previous_error,
         )
@@ -1163,8 +1570,8 @@ class Magiclass:
         method_name: str,
         positional_count: int,
         kwargs: dict[str, Any],
-    ) -> list[str]:
-        return _infer_caller_names_from_stack(positional_count)
+    ) -> CallSiteInsight:
+        return _infer_call_site_insight(method_name, positional_count)
 
     def _signature_key(
         self,
